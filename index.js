@@ -1592,6 +1592,24 @@ app.post("/stripe/verify-payment", verifyInternalRequest, async (req, res) => {
 
 // ?=====================================================
 
+// Notify the customer after a vendor accepts/rejects their booking
+const emitBookingUpdated = async (bookingId) => {
+  if (!io) return;
+  const booking = await bookingsCollection.findOne({
+    _id: new ObjectId(bookingId),
+  });
+  if (!booking) return;
+  io.to("user:" + booking.userId).emit("booking:updated", {
+    booking: {
+      _id: String(booking._id),
+      serviceName: booking.serviceName,
+      status: booking.status,
+    },
+    customerId: booking.userId,
+    vendorId: booking.vendorId,
+  });
+};
+
 // =========================================
 // CREATE BOOKING
 // =========================================
@@ -1726,6 +1744,13 @@ app.post("/bookings", verifyInternalRequest, async (req, res) => {
     };
 
     const result = await bookingsCollection.insertOne(booking);
+
+    // Realtime notification to the vendor: new booking request
+    if (io) {
+      io.to("user:" + booking.vendorId).emit("booking:new", {
+        booking: { ...booking, _id: String(result.insertedId) },
+      });
+    }
 
     return res.status(201).json({
       success: true,
@@ -2099,6 +2124,8 @@ app.patch("/bookings/:id/accept", verifyInternalRequest, async (req, res) => {
       });
     }
 
+    await emitBookingUpdated(id);
+
     res.status(200).json({
       success: true,
       message: "Booking accepted successfully",
@@ -2157,6 +2184,8 @@ app.patch("/bookings/:id/reject", verifyInternalRequest, async (req, res) => {
         message: "Pending booking not found",
       });
     }
+
+    await emitBookingUpdated(id);
 
     res.status(200).json({
       success: true,
