@@ -5,6 +5,9 @@ import { MongoClient, ObjectId } from "mongodb";
 import multer from "multer";
 
 import Stripe from "stripe";
+import { createServer } from "http";
+import { createHmac, timingSafeEqual } from "crypto";
+import { Server } from "socket.io";
 
 if (!process.env.STRIPE_SECRET_KEY) {
   throw new Error("STRIPE_SECRET_KEY is missing");
@@ -69,6 +72,11 @@ const servicesCollection = db.collection("services");
 const usersCollection = db.collection("user");
 const transactionsCollection = db.collection("transactions");
 const bookingsCollection = db.collection("bookings");
+const conversationsCollection = db.collection("conversations");
+const messagesCollection = db.collection("messages");
+
+// Socket.IO server instance (assigned when the HTTP server is created)
+let io;
 
 console.log("All MongoDB collections initialized successfully!");
 
@@ -2533,6 +2541,369 @@ app.get(
 );
 
 // =============================================
+// MESSAGING (free user <-> vendor chat + realtime)
+// =============================================
+const getUserByIdForChat = async (id) => {
+  if (!id || !ObjectId.isValid(id)) return null;
+  return usersCollection.findOne({ _id: new ObjectId(id) });
+};
+
+const resolveChatPair = async (requesterId, otherId) => {
+  const [requester, other] = await Promise.all([
+    getUserByIdForChat(requesterId),
+    getUserByIdForChat(otherId),
+  ]);
+  if (!requester || !other) return null;
+  const requesterType = requester.accountType || requester.role;
+  const otherType = other.accountType || other.role;
+  if (requesterType === "user" && otherType === "vendor") {
+    return { customerId: String(requesterId), vendorId: String(otherId) };
+  }
+  if (requesterType === "vendor" && otherType === "user") {
+    return { customerId: String(otherId), vendorId: String(requesterId) };
+  }
+  return null;
+};
+
+const findOrCreateChatConversation = async (customerId, vendorId, serviceId) => {
+  let conversation = await conversationsCollection.findOne({ customerId, vendorId });
+  if (conversation) return { conversation, created: false };
+  const now = new Date();
+  const doc = {
+    customerId,
+    vendorId,
+    participants: [customerId, vendorId],
+    startedFromServiceId:
+      serviceId && ObjectId.isValid(serviceId) ? String(serviceId) : null,
+    lastMessagePreview: "",
+    lastMessageAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const result = await conversationsCollection.insertOne(doc);
+  return { conversation: { ...doc, _id: result.insertedId }, created: true };
+};
+
+const formatChatMessage = (doc) => ({
+  _id: String(doc._id),
+  id: String(doc._id),
+  conversationId: doc.conversationId,
+  senderId: doc.senderId,
+  receiverId: doc.receiverId,
+  senderAccountType: doc.senderAccountType,
+  body: doc.body,
+  isRead: doc.isRead,
+  createdAt: doc.createdAt,
+});
+
+const toChatConversation = async (conv, viewerId) => {
+  const otherId =
+    conv.customerId === viewerId ? conv.vendorId : conv.customerId;
+  const other = await getUserByIdForChat(otherId);
+  const unreadCount = await messagesCollection.countDocuments({
+    conversationId: String(conv._id),
+    receiverId: viewerId,
+    isRead: false,
+  });
+  return {
+    _id: String(conv._id),
+    id: String(conv._id),
+    customerId: conv.customerId,
+    vendorId: conv.vendorId,
+    otherUser: {
+      id: String(otherId),
+      name: other?.name || "User",
+      image: other?.image || "",
+      accountType: otherId === conv.vendorId ? "vendor" : "user",
+    },
+    startedFromServiceId: conv.startedFromServiceId || null,
+    lastMessagePreview: conv.lastMessagePreview || "",
+    lastMessageAt: conv.lastMessageAt || conv.createdAt,
+    unreadCount,
+    createdAt: conv.createdAt,
+    updatedAt: conv.updatedAt,
+  };
+};
+
+const saveChatMessage = async (conversation, senderId, body) => {
+  const receiverId =
+    senderId === conversation.customerId
+      ? conversation.vendorId
+      : conversation.customerId;
+  const doc = {
+    conversationId: String(conversation._id),
+    customerId: conversation.customerId,
+    vendorId: conversation.vendorId,
+    senderId: String(senderId),
+    receiverId: String(receiverId),
+    senderAccountType: senderId === conversation.customerId ? "user" : "vendor",
+    body,
+    isRead: false,
+    createdAt: new Date(),
+  };
+  const result = await messagesCollection.insertOne(doc);
+  const preview = body.length > 80 ? body.slice(0, 80) + "..." : body;
+  await conversationsCollection.updateOne(
+    { _id: conversation._id },
+    {
+      $set: {
+        lastMessagePreview: preview,
+        lastMessageAt: doc.createdAt,
+        updatedAt: doc.createdAt,
+      },
+    },
+  );
+  return formatChatMessage({ ...doc, _id: result.insertedId });
+};
+
+const emitChatMessage = (message, clientTempId) => {
+  if (!io) return;
+  const payload = {
+    message: { ...message, clientTempId: clientTempId || null },
+    conversationId: message.conversationId,
+  };
+  io.to("user:" + message.senderId).emit("message:new", payload);
+  io.to("user:" + message.receiverId).emit("message:new", payload);
+  io.to("user:" + message.senderId).emit("conversation:updated", {
+    conversationId: message.conversationId,
+  });
+  io.to("user:" + message.receiverId).emit("conversation:updated", {
+    conversationId: message.conversationId,
+  });
+};
+
+const verifySocketTicket = (ticket) => {
+  try {
+    if (!ticket || typeof ticket !== "string" || !process.env.INTERNAL_API_SECRET) return null;
+    const parts = ticket.split(".");
+    if (parts.length !== 2) return null;
+    const [data, signature] = parts;
+    const expected = createHmac("sha256", process.env.INTERNAL_API_SECRET)
+      .update(data)
+      .digest("base64url");
+    const sigBuf = Buffer.from(signature);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) return null;
+    const payload = JSON.parse(Buffer.from(data, "base64url").toString("utf8"));
+    if (!payload.userId || !payload.exp || Date.now() > payload.exp) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+};
+
+const getChatConversationForUser = async (conversationId, userId) => {
+  if (!conversationId || !ObjectId.isValid(conversationId)) return null;
+  const conv = await conversationsCollection.findOne({
+    _id: new ObjectId(conversationId),
+  });
+  if (!conv) return null;
+  if (conv.customerId !== String(userId) && conv.vendorId !== String(userId)) {
+    return "forbidden";
+  }
+  return conv;
+};
+
+const validateChatBody = (body) => {
+  if (typeof body !== "string") return null;
+  const trimmed = body.trim();
+  if (!trimmed || trimmed.length > 1000) return null;
+  return trimmed;
+};
+
+app.post("/conversations", verifyInternalRequest, async (req, res) => {
+  try {
+    const userId = req.headers["x-user-id"];
+    const receiverId = req.body?.receiverId;
+
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "Authentication required" });
+    }
+    if (!receiverId || !ObjectId.isValid(receiverId)) {
+      return res.status(400).json({ success: false, message: "Invalid receiver" });
+    }
+    if (String(receiverId) === String(userId)) {
+      return res.status(400).json({ success: false, message: "You cannot message yourself" });
+    }
+
+    const pair = await resolveChatPair(String(userId), String(receiverId));
+    if (!pair) {
+      return res.status(400).json({
+        success: false,
+        message: "Messaging is only available between a customer and a vendor",
+      });
+    }
+
+    const { conversation, created } = await findOrCreateChatConversation(
+      pair.customerId,
+      pair.vendorId,
+      req.body?.serviceId,
+    );
+    const data = await toChatConversation(conversation, String(userId));
+
+    return res.status(created ? 201 : 200).json({
+      success: true,
+      created,
+      conversation: data,
+    });
+  } catch (error) {
+    console.error("Create Conversation Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to open conversation" });
+  }
+});
+
+app.get("/conversations", verifyInternalRequest, async (req, res) => {
+  try {
+    const userId = req.headers["x-user-id"];
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "Authentication required" });
+    }
+
+    const conversations = await conversationsCollection
+      .find({
+        $or: [{ customerId: String(userId) }, { vendorId: String(userId) }],
+      })
+      .sort({ updatedAt: -1 })
+      .toArray();
+
+    const data = await Promise.all(
+      conversations.map((conv) => toChatConversation(conv, String(userId))),
+    );
+
+    return res.status(200).json({ success: true, conversations: data });
+  } catch (error) {
+    console.error("List Conversations Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to load conversations" });
+  }
+});
+
+app.get("/conversations/:id/messages", verifyInternalRequest, async (req, res) => {
+  try {
+    const userId = req.headers["x-user-id"];
+    const conv = await getChatConversationForUser(req.params.id, userId);
+    if (!conv) {
+      return res.status(404).json({ success: false, message: "Conversation not found" });
+    }
+    if (conv === "forbidden") {
+      return res.status(403).json({ success: false, message: "Not a participant of this conversation" });
+    }
+
+    const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 100);
+    const query = { conversationId: String(conv._id) };
+    if (req.query.before) {
+      const before = new Date(req.query.before);
+      if (!Number.isNaN(before.getTime())) query.createdAt = { $lt: before };
+    }
+
+    const docs = await messagesCollection
+      .find(query)
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .toArray();
+
+    const unreadCount = await messagesCollection.countDocuments({
+      conversationId: String(conv._id),
+      receiverId: String(userId),
+      isRead: false,
+    });
+
+    return res.status(200).json({
+      success: true,
+      messages: docs.reverse().map(formatChatMessage),
+      unreadCount,
+    });
+  } catch (error) {
+    console.error("List Messages Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to load messages" });
+  }
+});
+
+app.post("/conversations/:id/messages", verifyInternalRequest, async (req, res) => {
+  try {
+    const userId = req.headers["x-user-id"];
+    const conv = await getChatConversationForUser(req.params.id, userId);
+    if (!conv) {
+      return res.status(404).json({ success: false, message: "Conversation not found" });
+    }
+    if (conv === "forbidden") {
+      return res.status(403).json({ success: false, message: "Not a participant of this conversation" });
+    }
+
+    const body = validateChatBody(req.body?.body);
+    if (!body) {
+      return res.status(400).json({
+        success: false,
+        message: "Message must be between 1 and 1000 characters",
+      });
+    }
+
+    const message = await saveChatMessage(conv, String(userId), body);
+    emitChatMessage(message, null);
+
+    return res.status(201).json({ success: true, message });
+  } catch (error) {
+    console.error("Send Message Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to send message" });
+  }
+});
+
+app.patch("/conversations/:id/messages/read", verifyInternalRequest, async (req, res) => {
+  try {
+    const userId = req.headers["x-user-id"];
+    const conv = await getChatConversationForUser(req.params.id, userId);
+    if (!conv) {
+      return res.status(404).json({ success: false, message: "Conversation not found" });
+    }
+    if (conv === "forbidden") {
+      return res.status(403).json({ success: false, message: "Not a participant of this conversation" });
+    }
+
+    const result = await messagesCollection.updateMany(
+      {
+        conversationId: String(conv._id),
+        receiverId: String(userId),
+        isRead: false,
+      },
+      { $set: { isRead: true, readAt: new Date() } },
+    );
+
+    if (io) {
+      const otherId =
+        String(userId) === conv.customerId ? conv.vendorId : conv.customerId;
+      io.to("user:" + otherId).emit("message:read", {
+        conversationId: String(conv._id),
+        readerId: String(userId),
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      modifiedCount: result.modifiedCount,
+    });
+  } catch (error) {
+    console.error("Mark Messages Read Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to mark messages as read" });
+  }
+});
+
+app.get("/messages/unread-count", verifyInternalRequest, async (req, res) => {
+  try {
+    const userId = req.headers["x-user-id"];
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "Authentication required" });
+    }
+    const unreadCount = await messagesCollection.countDocuments({
+      receiverId: String(userId),
+      isRead: false,
+    });
+    return res.status(200).json({ success: true, unreadCount });
+  } catch (error) {
+    console.error("Unread Count Error:", error);
+    return res.status(500).json({ success: false, message: "Failed to load unread count" });
+  }
+});
+
+// =============================================
 // 9. HOME ROUTE
 // =============================================
 
@@ -2565,6 +2936,121 @@ app.use((error, req, res, next) => {
 });
 
 // =============================================
+// SOCKET.IO REALTIME CHAT SERVER
+// =============================================
+const httpServer = createServer(app);
+
+io = new Server(httpServer, {
+  cors: {
+    origin: process.env.CLIENT_URL
+      ? process.env.CLIENT_URL.replace(/\/+$/, "")
+      : "*",
+    methods: ["GET", "POST"],
+  },
+});
+
+io.use((socket, next) => {
+  const payload = verifySocketTicket(socket.handshake.auth?.ticket);
+  if (!payload) return next(new Error("Unauthorized"));
+  socket.userId = String(payload.userId);
+  socket.accountType = payload.accountType;
+  next();
+});
+
+io.on("connection", (socket) => {
+  socket.join("user:" + socket.userId);
+
+  socket.on("message:send", async (payload) => {
+    const { conversationId, receiverId, body, clientTempId } = payload || {};
+    try {
+      const text = validateChatBody(body);
+      if (!text) {
+        socket.emit("message:error", {
+          clientTempId: clientTempId || null,
+          message: "Message must be between 1 and 1000 characters",
+        });
+        return;
+      }
+
+      let conversation = null;
+
+      if (conversationId && ObjectId.isValid(conversationId)) {
+        const found = await getChatConversationForUser(conversationId, socket.userId);
+        if (found === "forbidden") {
+          socket.emit("message:error", {
+            clientTempId: clientTempId || null,
+            message: "Not a participant of this conversation",
+          });
+          return;
+        }
+        conversation = found;
+      }
+
+      if (!conversation) {
+        if (!receiverId || !ObjectId.isValid(receiverId)) {
+          socket.emit("message:error", {
+            clientTempId: clientTempId || null,
+            message: "Invalid receiver",
+          });
+          return;
+        }
+        const pair = await resolveChatPair(socket.userId, String(receiverId));
+        if (!pair) {
+          socket.emit("message:error", {
+            clientTempId: clientTempId || null,
+            message: "Messaging is only available between a customer and a vendor",
+          });
+          return;
+        }
+        conversation = (
+          await findOrCreateChatConversation(pair.customerId, pair.vendorId, null)
+        ).conversation;
+      }
+
+      const message = await saveChatMessage(conversation, socket.userId, text);
+      emitChatMessage(message, clientTempId || null);
+    } catch (error) {
+      console.error("Socket Send Message Error:", error);
+      socket.emit("message:error", {
+        clientTempId: clientTempId || null,
+        message: "Failed to send message",
+      });
+    }
+  });
+
+  socket.on("message:read", async (payload) => {
+    try {
+      const conv = await getChatConversationForUser(
+        payload?.conversationId,
+        socket.userId,
+      );
+      if (!conv || conv === "forbidden") return;
+
+      await messagesCollection.updateMany(
+        {
+          conversationId: String(conv._id),
+          receiverId: socket.userId,
+          isRead: false,
+        },
+        { $set: { isRead: true, readAt: new Date() } },
+      );
+
+      const otherId =
+        socket.userId === conv.customerId ? conv.vendorId : conv.customerId;
+      io.to("user:" + otherId).emit("message:read", {
+        conversationId: String(conv._id),
+        readerId: socket.userId,
+      });
+    } catch (error) {
+      console.error("Socket Mark Read Error:", error);
+    }
+  });
+
+  socket.on("disconnect", () => {});
+});
+
+
+// =============================================
 // 11. CONNECT DATABASE AND START SERVER
 // =============================================
 
@@ -2576,7 +3062,7 @@ client
   .then(() => {
     console.log("Successfully connected to MongoDB!");
 
-    app.listen(port, () => {
+    httpServer.listen(port, () => {
       console.log(`Server listening on port ${port}`);
     });
   })
