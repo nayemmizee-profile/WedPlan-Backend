@@ -468,7 +468,7 @@ app.get("/vendor/services", verifyInternalRequest, async (req, res) => {
         },
         {
           $group: {
-            _id: "$status",
+            _id: { $ifNull: ["$approvalStatus", "$status"] },
             count: { $sum: 1 },
           },
         },
@@ -588,16 +588,30 @@ const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // GET: Fetch All Users with Search, Role & Pagination
 app.get("/admin/users", verifyAdmin, async (req, res) => {
   try {
-    const { search = "", accountType = "", page = 1, limit = 10 } = req.query;
+    const {
+      search = "",
+      accountType = "",
+      role = "",
+      page = 1,
+      limit = 10,
+    } = req.query;
 
     const currentPage = Math.max(1, Number(page) || 1);
     const pageLimit = Math.min(50, Math.max(1, Number(limit) || 10));
 
     const filter = {};
 
-    // Role Filter
-    if (accountType) {
-      filter.accountType = accountType;
+    // Role Filter (accept both accountType and role, admin is by user ID list)
+    const requestedType = accountType || role;
+
+    if (requestedType === "admin") {
+      filter._id = {
+        $in: adminUserIds
+          .filter((id) => ObjectId.isValid(id))
+          .map((id) => new ObjectId(id)),
+      };
+    } else if (requestedType) {
+      filter.accountType = requestedType;
     }
 
     // Search by Name or Email
@@ -1684,6 +1698,7 @@ app.post("/bookings", verifyInternalRequest, async (req, res) => {
       serviceCategory: service.category,
       servicePrice: service.price,
       serviceImage: service.images?.[0] || "",
+      eventLocation: service.location || "",
 
       vendorId: service.vendorId?.toString(),
       vendorName: service.vendorName,
@@ -1808,6 +1823,225 @@ app.get("/vendor/bookings", verifyInternalRequest, async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to fetch bookings",
+    });
+  }
+});
+
+// ==============================================
+// VENDOR PROFILE
+// ==============================================
+const vendorProfileFields = [
+  "name",
+  "businessName",
+  "phone",
+  "location",
+  "image",
+];
+
+const toVendorProfile = (user) => ({
+  name: user.name || "",
+  email: user.email || "",
+  image: user.image || "",
+  businessName: user.businessName || "",
+  phone: user.phone || "",
+  location: user.location || "",
+});
+
+app.get("/api/vendor/profile", verifyInternalRequest, async (req, res) => {
+  try {
+    const vendorId = req.headers["x-user-id"];
+    const accountType = req.headers["x-user-account-type"];
+
+    if (!vendorId || !ObjectId.isValid(vendorId)) {
+      return res.status(401).json({
+        success: false,
+        message: "Vendor authentication required",
+      });
+    }
+
+    if (accountType !== "vendor") {
+      return res.status(403).json({
+        success: false,
+        message: "Only vendors can access this profile",
+      });
+    }
+
+    const vendor = await usersCollection.findOne({
+      _id: new ObjectId(vendorId),
+    });
+
+    if (!vendor) {
+      return res.status(404).json({
+        success: false,
+        message: "Vendor not found",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      profile: toVendorProfile(vendor),
+    });
+  } catch (error) {
+    console.error("Get Vendor Profile Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch vendor profile",
+    });
+  }
+});
+
+app.patch("/api/vendor/profile", verifyInternalRequest, async (req, res) => {
+  try {
+    const vendorId = req.headers["x-user-id"];
+    const accountType = req.headers["x-user-account-type"];
+
+    if (!vendorId || !ObjectId.isValid(vendorId)) {
+      return res.status(401).json({
+        success: false,
+        message: "Vendor authentication required",
+      });
+    }
+
+    if (accountType !== "vendor") {
+      return res.status(403).json({
+        success: false,
+        message: "Only vendors can update this profile",
+      });
+    }
+
+    const updates = {};
+
+    for (const field of vendorProfileFields) {
+      if (field in req.body) {
+        const value = req.body[field];
+
+        if (typeof value !== "string") {
+          return res.status(400).json({
+            success: false,
+            message: `Invalid ${field}`,
+          });
+        }
+
+        updates[field] = value.trim();
+      }
+    }
+
+    if ("name" in updates && !updates.name) {
+      return res.status(400).json({
+        success: false,
+        message: "Name is required",
+      });
+    }
+
+    if (updates.image && !/^https?:\/\//i.test(updates.image)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid profile image",
+      });
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No profile fields to update",
+      });
+    }
+
+    updates.updatedAt = new Date();
+
+    const result = await usersCollection.updateOne(
+      { _id: new ObjectId(vendorId) },
+      { $set: updates },
+    );
+
+    if (!result.matchedCount) {
+      return res.status(404).json({
+        success: false,
+        message: "Vendor not found",
+      });
+    }
+
+    const vendor = await usersCollection.findOne({
+      _id: new ObjectId(vendorId),
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Profile updated successfully",
+      profile: toVendorProfile(vendor),
+    });
+  } catch (error) {
+    console.error("Update Vendor Profile Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update vendor profile",
+    });
+  }
+});
+
+// ==============================================
+// VENDOR DASHBOARD STATS
+// ==============================================
+app.get("/vendor/dashboard", verifyInternalRequest, async (req, res) => {
+  try {
+    const vendorId = req.headers["x-user-id"];
+    const accountType = req.headers["x-user-account-type"];
+
+    if (!vendorId || !ObjectId.isValid(vendorId)) {
+      return res.status(401).json({
+        success: false,
+        message: "Vendor authentication required",
+      });
+    }
+
+    if (accountType !== "vendor") {
+      return res.status(403).json({
+        success: false,
+        message: "Only vendors can access this dashboard",
+      });
+    }
+
+    const vendor = await usersCollection.findOne({
+      _id: new ObjectId(vendorId),
+    });
+
+    if (!vendor) {
+      return res.status(404).json({
+        success: false,
+        message: "Vendor not found",
+      });
+    }
+
+    const [totalServices, activeServices, pendingBookings, acceptedBookings] =
+      await Promise.all([
+        servicesCollection.countDocuments({ vendorId }),
+        servicesCollection.countDocuments({
+          vendorId,
+          approvalStatus: "approved",
+          isActive: true,
+        }),
+        bookingsCollection.countDocuments({ vendorId, status: "pending" }),
+        bookingsCollection.countDocuments({ vendorId, status: "accepted" }),
+      ]);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        totalServices,
+        activeServices,
+        pendingBookings,
+        acceptedBookings,
+        subscriptionPlan: vendor.subscriptionPlan?.toLowerCase() || "free",
+      },
+    });
+  } catch (error) {
+    console.error("Vendor Dashboard Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to load vendor dashboard",
     });
   }
 });
@@ -2254,11 +2488,36 @@ app.get(
         plan: latestPayment?.plan?.toLowerCase() || "free",
         status: user.subscriptionStatus || "inactive",
         expiryDate: user.subscriptionExpiry || null,
+        expiresAt: user.subscriptionExpiry || null,
       };
+
+      const plans = [
+        {
+          name: "Free",
+          price: 0,
+          features: [
+            "Up to 3 service listings",
+            "Appear in customer search",
+            "Receive booking requests",
+          ],
+        },
+        {
+          name: "Premium",
+          price: 199,
+          features: [
+            "Unlimited service publishing",
+            "Showcase all your wedding services",
+            "Reach more potential customers",
+            "Lifetime premium membership",
+            "No monthly or yearly subscription",
+          ],
+        },
+      ];
 
       return res.status(200).json({
         success: true,
         subscription,
+        plans,
         totalTransactions: transactions.length,
         transactions,
       });
